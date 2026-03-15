@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace LogiTrack.Controller
 {
@@ -9,10 +10,12 @@ namespace LogiTrack.Controller
     public class InventoryController : ControllerBase
     {
         private readonly LogiTrackContext _context;
+        private readonly IMemoryCache _cache;
 
-        public InventoryController(LogiTrackContext context)
+        public InventoryController(LogiTrackContext context, IMemoryCache cache)
         {
             _context = context;
+            _cache = cache;
         }
 
         // helper queries
@@ -26,8 +29,18 @@ namespace LogiTrack.Controller
         [HttpGet]
         public async Task<ActionResult<IEnumerable<InventoryItem>>> GetInventory()
         {
-            var list = await _context.InventoryItems.ToListAsync();
-            return list;
+            const string cacheKey = "InventoryList";
+            if (!_cache.TryGetValue(cacheKey, out List<InventoryItem>? list))
+            {
+                list = await _context.InventoryItems
+                    .Include(i => i.Orders)
+                    .AsNoTracking()
+                    .ToListAsync();
+                var cacheEntryOptions = new MemoryCacheEntryOptions()
+                    .SetSlidingExpiration(TimeSpan.FromSeconds(30));
+                _cache.Set(cacheKey, list, cacheEntryOptions);
+            }
+            return list ?? new List<InventoryItem>();
         }
 
         // GET: api/Inventory/5
@@ -35,7 +48,20 @@ namespace LogiTrack.Controller
         [ProducesResponseType(StatusCodes.Status404NotFound)]
         public async Task<ActionResult<InventoryItem>> GetInventoryItem(int id)
         {
-            var item = await GetItemAsync(id);
+            string cacheKey = $"InventoryItem_{id}";
+            if (!_cache.TryGetValue(cacheKey, out InventoryItem? item))
+            {
+                item = await _context.InventoryItems
+                    .Include(i => i.Orders)
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(i => i.ItemId == id);
+                if (item != null)
+                {
+                    var cacheEntryOptions = new MemoryCacheEntryOptions()
+                        .SetSlidingExpiration(TimeSpan.FromSeconds(30));
+                    _cache.Set(cacheKey, item, cacheEntryOptions);
+                }
+            }
             return item is null ? NotFound() : item;
         }
 
@@ -46,7 +72,9 @@ namespace LogiTrack.Controller
         {
             _context.InventoryItems.Add(item);
             await _context.SaveChangesAsync();
-
+            // Invalidate cache
+            _cache.Remove("InventoryList");
+            _cache.Remove($"InventoryItem_{item.ItemId}");
             return CreatedAtAction(nameof(GetInventoryItem), new { id = item.ItemId }, item);
         }
 
@@ -64,6 +92,9 @@ namespace LogiTrack.Controller
             try
             {
                 await _context.SaveChangesAsync();
+                // Invalidate cache
+                _cache.Remove("InventoryList");
+                _cache.Remove($"InventoryItem_{id}");
             }
             catch (DbUpdateConcurrencyException)
             {
@@ -73,7 +104,6 @@ namespace LogiTrack.Controller
                 }
                 throw;
             }
-
             return NoContent();
         }
 
@@ -91,7 +121,9 @@ namespace LogiTrack.Controller
 
             _context.InventoryItems.Remove(item);
             await _context.SaveChangesAsync();
-
+            // Invalidate cache
+            _cache.Remove("InventoryList");
+            _cache.Remove($"InventoryItem_{id}");
             return NoContent();
         }
     }
